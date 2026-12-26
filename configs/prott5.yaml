@@ -1,0 +1,68 @@
+name: bifocal_prott5
+backbone: prott5
+input_dim: 1024
+paths:
+  backbone_model: models/prott5
+  scope_train_fasta: data/prott5/scope_train.fasta
+  scope_train_pooled: data/prott5/scope_train_pooled.pkl
+  scope_train_residue_dir: data/prott5/scope_train_residues
+  scope_train_tm: data/prott5/scope_train_tm.npy
+  scope_dev_ordinals: data/prott5/scope_dev_ordinals.npy
+  scope_3di_tokens: data/prott5/scope_3di_tokens.pt
+  train_domains_tsv: data/prott5/train_domains.tsv
+  dev_domains_tsv: data/prott5/dev_domains.tsv
+  gtalign_corr_dir: data/prott5/gtalign_correspondences
+global_branch:
+  output_dim: 256
+  dropout: 0.0
+  smooth_l1_beta: 0.05
+  lr: 0.0001
+  weight_decay: 0.01
+  epochs: 60
+  min_epochs: 45
+  early_stop_patience: 15
+  groups_per_epoch: 80000
+  candidates_per_query: 8
+  batch_size: 64
+head1:
+  architecture: cnn13
+  cnn_channels: 128
+  num_tokens: 32
+  dropout: 0.0
+  guide_weight: 1.0
+  balance_weight: 0.2
+  lr: 0.0005
+  weight_decay: 0.0001
+  min_lr: 2.0e-05
+  lr_reduce_factor: 0.2
+  lr_reduce_patience: 6
+  epochs: 120
+  min_epochs: 60
+  patience: 12
+  temp_start: 1.0
+  temp_end: 0.25
+  temp_anneal_epochs: 40
+head2:
+  cnn_channels: 128
+  num_tokens: 32
+  dropout: 0.0
+  local_radius: 6
+  nce_temp: 0.15
+  mi_weight: 1.0
+  balance_weight: 0.2
+  lr: 0.0001
+  min_lr: 1.0e-05
+  weight_decay: 0.001
+  epochs: 15
+  warmup_epochs: 2
+  temp_start: 1.0
+  temp_end: 0.5
+  temp_anneal_epochs: 10
+  pairs_per_epoch: 1024
+  batch_pairs: 64
+  anchors_per_pair: 32
+calibration:
+  w2_grid: [0.2, 0.35, 0.5, 0.75, 1.0]
+  gap_open_grid: [4.0, 6.0, 8.0, 10.0, 12.0]
+  gap_extend_grid: [0.5, 1.0, 1.5, 2.0]
+  aa_gap_open_grid: [6.0, 8.0, 10.0, 12.0]

@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Compiled C++ shared libraries
+bifocal/csrc/*.so
+bifocal/csrc/*.dylib
+
+# Local data, models, runs, and outputs
+data/
+models/
+runs/
+results/
+
+# OS & editor artifacts
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

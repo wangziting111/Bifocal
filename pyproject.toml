@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bifocal"
+version = "1.0.0"
+description = "Bifocal: Sequence-Only Protein Homology Search with Global Embeddings and Factorized Residue Alphabets"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.21",
+    "torch>=1.13",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+plm = [
+    "transformers>=4.28,<5.0",
+    "sentencepiece>=0.1.99",
+    "fair-esm>=2.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["bifocal*"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]
+"tests/*.py" = ["E402"]
