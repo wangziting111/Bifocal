@@ -15,7 +15,10 @@ bifocal/csrc/*.dylib
 
 # Local data, models, runs, and outputs
 data/
+indexes/
 models/
+raw/
+sources/
 runs/
 results/
 

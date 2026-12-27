@@ -40,6 +40,9 @@ Bifocal/
 │   └── esm1b_s42/
 ├── configs/                  # Backbone-specific training and encoding YAML configs
 ├── scripts/
+│   ├── prepare_*.py          # SCOPe40, CATH, Swiss-Prot, manual alignments and probes
+│   ├── evaluate_*.py         # Retrieval, localization, structural and residue-level metrics
+│   ├── compare_retrieval.py  # Paired cluster intervals and CATH Avg6
 │   ├── encode_database.py    # Single-pass streaming FASTA -> Bifocal index builder
 │   ├── search.py             # Multi-scale search & optional Top-k traceback CLI
 │   ├── train_global.py       # Train global projection head
@@ -47,7 +50,8 @@ Bifocal/
 │   ├── train_head2_and_calibrate.py  # Train H2 (correspondence) & calibrate SW parameters
 │   └── run_train_pipeline.sh # End-to-end 3-stage training script
 └── tests/
-    └── test_bifocal_cpu.py   # Pure-CPU verification suite
+    ├── test_bifocal_cpu.py   # Kernels, checkpoints and search CLI
+    └── test_*.py             # Data and evaluation edge cases
 ```
 
 ---
@@ -109,11 +113,131 @@ python3 scripts/search.py \
 
 ## Training
 
-Training requires separately prepared SCOPe40-train sequences, frozen PLM residue/pooled embeddings, pairwise TM-scores, Foldseek 3Di labels, and GTalign residue correspondences configured in `configs/<backbone>.yaml`.
+Run from the repository root. Use `pip install -e '.[plm,benchmark]'` and build the kernels as above. Raw data, frozen PLMs and external binaries are not distributed here. Keep each input snapshot and use new output directories. For example, with the default ProstT5 config:
+
+1. Extract `plmsearch_data.tar.gz` from [PLMSearch v1.0.0](https://zenodo.org/records/11480660) to `raw/plmsearch_data/`. Keep `train/scope40_train` and `scope_test` intact. The TM matrix has no IDs; `split` checks the FASTA hashes, not just sequence counts.
+2. Extract [SCOPe](https://scop.berkeley.edu/downloads/) `pdbstyle-sel-gs-bib-40-2.01.tgz` to `raw/pdbstyle-2.01/`. Install Foldseek (training revision `ef4e960ab84fc502665eb7b84573dfff9c2aa89d`) and GTalign 1.1.2. The supervised stages use training structures only.
+3. Run `split` first. It writes the ordered FASTAs, held-out labels, TM matrix, Global development ordinals and fold-disjoint H1/H2 partitions. **Only `split` is needed to evaluate a bundled checkpoint on SCOPe40.** The remaining stages write H1 labels, H2 anchors and frozen PLM features to the paths consumed by training.
+
+```bash
+python scripts/prepare_scope.py split --plmsearch-dir raw/plmsearch_data --out-dir data/prostt5
+python scripts/prepare_scope.py 3di --structures raw/pdbstyle-2.01 --threads 16 --out-dir data/prostt5
+python scripts/prepare_scope.py gtalign --structures raw/pdbstyle-2.01 --out-dir data/prostt5
+python scripts/prepare_scope.py embed --config configs/prostt5.yaml --device cuda --out-dir data/prostt5
+```
+
+For a different backbone, change both `--config` and `--out-dir` to match `configs/<backbone>.yaml`. Reuse the split and structural supervision, not the embeddings.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_train_pipeline.sh \
     configs/prostt5.yaml runs/prostt5_s42 42 32
+```
+
+---
+
+## Evaluation
+
+The following Bash examples share a checkpoint and an encoding helper. Keep the encoder's `shards/` for full-database accuracy: the evaluator projects the pooled features again in FP32. Indexed retrieval and CPU timing use stored FP16 vectors with FP32 dot products. Index accessions, sequence hashes and checkpoint fingerprints must match.
+
+```bash
+ckpt=checkpoints/prostt5_s42
+scope=data/prostt5
+encode() {
+    python scripts/encode_database.py --config configs/prostt5.yaml --ckpt-dir "$ckpt" \
+        --fasta "$1" --out-dir "$2"
+}
+encode "$scope/test.fasta" indexes/scope
+python scripts/evaluate_retrieval.py --benchmark scope --data-dir "$scope" \
+    --db-index indexes/scope --ckpt-dir "$ckpt" --out-dir results/scope
+```
+
+`summary.json` records inputs, scoring settings, means and support. `per_query.tsv` retains the contributions and resampling groups. `hits.tsv` contains the first 50 ranked IDs **for export only**. AP uses the full positive denominator, including unreturned positives. SCOPe40 groups tied scores, removes nearer relatives after scoring, and reports family, cross-family superfamily and cross-superfamily fold MAP plus ROC1. Full unfiltered runs also report PLMSearch weighted AUPR through observed recall, without an artificial endpoint.
+
+### CATH retrieval and localization
+
+Use [CATH v4.3.0](https://download.cathdb.info/cath/releases/all-releases/v4_3_0/) classification and sequence files, [wwPDB SEQRES](https://files.wwpdb.org/pub/pdb/derived_data/pdb_seqres.txt.gz), [SIFTS](https://ftp.ebi.ac.uk/pub/databases/msd/sifts/flatfiles/tsv/pdb_chain_uniprot.tsv.gz) and MMseqs2. SEQRES and SIFTS are rolling sources: the paper used November 2026 SEQRES and 2026-11-15 SIFTS. New snapshots can change membership.
+
+```bash
+python scripts/prepare_cath.py \
+    --domain-list raw/cath-domain-list-v4_3_0.txt --domall raw/cath-domain-boundaries-v4_3_0.txt \
+    --unclassified raw/cath-unclassified-list-v4_3_0.txt --domain-fasta raw/cath-domain-seqs-v4_3_0.fa \
+    --seqres raw/pdb_seqres.txt.gz --sifts raw/pdb_chain_uniprot.tsv.gz \
+    --scope-train "$scope/scope_train.fasta" --threads 8 --out-dir data/cath
+
+for split in chain_filtered nr95 domain_filtered; do
+    d=data/cath/$split
+    encode "$d/queries.fasta" "indexes/$split/domains"
+    encode "$d/targets.fasta" "indexes/$split/chains"
+    for direction in forward reverse; do
+        q=domains; t=chains
+        if [ "$direction" = reverse ]; then q=chains; t=domains; fi
+        python scripts/evaluate_retrieval.py --benchmark cath --data-dir "$d" --direction "$direction" \
+            --query-index "indexes/$split/$q" --db-index "indexes/$split/$t" --ckpt-dir "$ckpt" \
+            --out-dir "results/${split}_${direction}"
+    done
+done
+```
+
+Each split stores packed positive and excluded masks (`labels.npz`), ordered FASTAs and one-based inclusive domain segments (`domains.tsv.gz`). Reverse search uses the full chain index but evaluates only chains with eligible positives. For the paper's Domain-Filtered split, check for 5,374 domains, 29,081 chains, 21,546 reverse queries and 1,150,727 positive pairs.
+
+- Add `--regions` to a full Local or fused run for exact FP32 traceback over **every** positive pair, Region F1 and LocalizedHit@1. Add `--strata` in Forward for precision at original positive ranks by copy, domain share, continuity, position and sequence identity.
+- For open-set confidence, use Domain-Filtered Reverse with `--mode indexed --open-set --open-draws 3000`. This restores orphan chains and fits thresholds on disjoint calibration groups. `joint_neg` uses calibration orphans only; `joint_supervised` is a separate labeled control. Omit `--open-draws` for point estimates.
+- For `--mode indexed` the defaults are `--k-local 1000 --k-global 500`. SCOPe40 and CATH apply masks after the union, normalize eligible candidates, then append the remaining Global ranking for fused search. Indexed `--method local` uses only seeds, with no tail; `--method union-local` keeps the union and tail but ranks its head by SW. `--candidate-only` selects eligible CATH candidates before both quotas and omits the tail.
+- `--method global`, `--method equal`, `--no-aa` and `--alphabet h1|h2` select controls. Single-alphabet runs without AA need both development-selected gap penalties. `--scores` accepts headerless `query target signed_score` rows (optionally `.gz`), keeping the best score per pair. Use `--method local` for a standalone ranker (no index needed) or `laf`/`equal` for a Global hybrid (missing local scores become zero). For fixed PfamClan candidates supply `--clans` (`id clan`) and `--ss-scores` (`query target score` for sole matches), both headerless.
+- Add `--timing search --threads 32` instead of computing metrics for one warmup and three timed searches (512 CATH queries per direction, seed 53; all Swiss-Prot queries). `--timing end-to-end` on indexed CATH LAF includes fresh encoding of 128 queries with resident models. Timing excludes index construction and output. Control affinity, BLAS threads and host load separately.
+
+Paired comparison: give run folders in matched seed order, or a single folder for a fixed predictor. Repeat `--a ... --b ...` six times for CATH Avg6; use both directions of each split. Differences are A minus B in fractions, with paired cluster intervals (3,000 draws, seed 53). Avg6 averages the six Bonferroni-adjusted endpoints.
+
+```bash
+python scripts/evaluate_retrieval.py --benchmark scope --data-dir "$scope" --db-index indexes/scope \
+    --ckpt-dir "$ckpt" --method local --out-dir results/scope_local
+python scripts/compare_retrieval.py --metric sf_map --a results/scope --b results/scope_local \
+    --output results/paired.json
+```
+
+### Swiss-Prot
+
+Use the uncompressed [AFDB v6 Swiss-Prot archive](https://alphafold.ebi.ac.uk/download), [Swiss-Prot](https://www.uniprot.org/help/downloads) release `2026_04`, MMseqs2 supporting `--prefilter-mode 2` and TM-align. `--scope-labels` also builds NR95 groups for paired intervals. The model offsets in `models.tsv` refer to this exact tar file.
+
+```bash
+python scripts/prepare_swiss.py --afdb raw/swissprot_pdb_v6.tar --uniprot raw/uniprot_sprot.fasta.gz \
+    --scope-train "$scope/scope_train.fasta" --scope-test "$scope/test.fasta" \
+    --scope-labels "$scope/test.tsv" --out-dir data/swiss --threads 8
+encode data/swiss/targets.fasta indexes/swiss/targets
+for panel in domains chains; do
+    encode "data/swiss/$panel.fasta" "indexes/swiss/$panel"
+    python scripts/evaluate_retrieval.py --benchmark swiss --queries "$panel" --data-dir data/swiss \
+        --mode indexed --query-index "indexes/swiss/$panel" --db-index indexes/swiss/targets \
+        --ckpt-dir "$ckpt" --out-dir "results/swiss_$panel"
+    python scripts/evaluate_swiss.py --queries "$panel" --data-dir data/swiss \
+        --hits "results/swiss_$panel/hits.tsv" --afdb raw/swissprot_pdb_v6.tar \
+        --scope-structures raw/plmsearch_data/scope_test/structure --threads 8 \
+        --output "results/swiss_$panel/tm.json"
+done
+```
+
+Unlike CATH, Swiss-Prot masks apply before both indexed quotas. For another ranker use `query_id`, `rank` (one-based), `target_id` TSV columns. Replace coordinate inputs with `--tm-scores` (`query_id`, `target_id`, `tm_q` TSV) for cached, **query-normalized** TM-align scores. Missing ranks score zero; missing scores for returned pairs are errors. `--compare-with` subtracts a previous score JSON on the same panel.
+
+### Manual alignments, functional sites and structural probes
+
+Use the PLMAlign `alignment_benchmark/` tree with `pdblistdup.csv`, `pdblistsam.csv`, fragment PDBs and `*.manual.ali`. For manual F1 only use `--skip-functional` in place of the annotation, download and split flags. For functional endpoints, retain the public PDB, PDBe, UniProt and M-CSA cache; omit `--download` to replay offline. Repeat with `malisam` instead of `malidup`.
+
+```bash
+python scripts/prepare_alignment.py --alignment-dir raw/alignment_benchmark --benchmark malidup \
+    --annotations-dir sources --download --split-dir "$scope" --out-dir data/malidup
+encode data/malidup/fragments.fasta indexes/malidup
+python scripts/evaluate_alignment.py --pairs data/malidup/pairs.json --index indexes/malidup \
+    --ckpt-dir "$ckpt" --ablations --output results/malidup.json
+```
+
+For probes, use Biopython 1.86, Foldseek 10.941cd33 and conda-forge `dssp=4.6.1` with the `mkdssp` Python binding. To match the common Pearson support, run the [ProstT5 predictor](https://github.com/mheinzinger/ProstT5/blob/main/scripts/predict_3Di_encoderOnly.py) and supply its predictions. Without this reference the set of defined folds can differ.
+
+```bash
+python ProstT5/scripts/predict_3Di_encoderOnly.py --input "$scope/test.fasta" --output data/test_3di.fasta \
+    --model models/prostt5 --half 1 --output_probs 0
+python scripts/prepare_probes.py --fasta "$scope/test.fasta" --labels "$scope/test.tsv" \
+    --structures raw/plmsearch_data/scope_test/structure --predicted-3di data/test_3di.fasta --out-dir data/probes
+python scripts/evaluate_probes.py --data data/probes/sites.npz --index indexes/scope --output results/probes.json
 ```
 
 ---

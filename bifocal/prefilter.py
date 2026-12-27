@@ -44,6 +44,17 @@ class SearchHit:
 
 
 @dataclass
+class CandidateScores:
+    """Unranked batch. Only the first counts[i] slots of each row are valid."""
+
+    indices: np.ndarray
+    counts: np.ndarray
+    local: np.ndarray
+    global_scores: np.ndarray | None
+    timing: dict
+
+
+@dataclass
 class BifocalIndex:
     """In-memory database index loaded from a Bifocal index directory."""
 
@@ -321,6 +332,50 @@ class BifocalSearchEngine:
         mode = self.fusion_mode if fusion_mode is None else fusion_mode
         if mode not in FUSION_MODES:
             raise ValueError(f"Unknown fusion mode {mode!r}; choose from {FUSION_MODES}")
+        batch = self.score_candidates(
+            q_global, q1, q2, q_offsets, q_aa, k_local=k_local, k_global=k_global,
+            top_m=top_m, int16_scale=int16_scale,
+        )
+        start = time.perf_counter()
+        results = []
+        for i, count in enumerate(batch.counts):
+            ids = batch.indices[i, :count]
+            qs = slice(int(q_offsets[i]), int(q_offsets[i + 1]))
+            results.append(self._hits(
+                ids, batch.global_scores[i, ids], batch.local[i, :count],
+                q1[qs], q2[qs], None if q_aa is None else q_aa[qs], top_out, traceback_topk, mode,
+            ))
+        timing = batch.timing
+        fusion_ms = 1000 * (time.perf_counter() - start) / len(results) if results else 0.0
+        timing["ms_per_query_fuse_tb"] = round(fusion_ms, 3)
+        timing["ms_per_query_total"] = round(timing["ms_per_query_total"] + fusion_ms, 3)
+        timing["fusion_mode"] = mode
+        return results, timing
+
+    def score_candidates(
+        self,
+        q_global: np.ndarray,
+        q1: np.ndarray,
+        q2: np.ndarray,
+        q_offsets: np.ndarray,
+        q_aa: np.ndarray | None = None,
+        *,
+        k_local: int = 1000,
+        k_global: int = 500,
+        top_m: int = 32,
+        int16_scale: float = 4.0,
+        refill_mask: np.ndarray | None = None,
+        local_only: bool = False,
+    ) -> CandidateScores:
+        """Score the whole union before benchmark exclusions, moment matching or truncation.
+
+        With refill_mask, select both quotas among non-masked targets instead
+        (Swiss-Prot). For Local alone, skip the global scan and union.
+        """
+        if k_local < 0 or k_global < 0 or top_m < 1:
+            raise ValueError("Candidate budgets must be non-negative and top_m positive")
+        if local_only and k_global:
+            raise ValueError("local_only requires k_global=0")
         if self.use_aa and q_aa is None:
             raise ValueError("Dual+AA search requires query amino-acid indices (q_aa).")
 
@@ -359,10 +414,16 @@ class BifocalSearchEngine:
             raise ValueError(
                 f"Query embedding dim ({dim}) != database embedding dim ({self.index.global_vecs.shape[1]})"
             )
+        extra = 0
+        if refill_mask is not None:
+            if refill_mask.shape != (nq, nt) or refill_mask.dtype != np.bool_:
+                raise ValueError("refill_mask must be a boolean query-by-target matrix")
+            extra = int(refill_mask.sum(axis=1).max(initial=0))
         if nq == 0:
-            return [], {
+            return CandidateScores(
+                np.empty((0, 0), np.int32), np.empty(0, np.int32), np.empty((0, 0), np.float32),
+                None if local_only else np.empty((0, nt), np.float32), {
                 "scoring_mode": "dual_aa" if self.use_aa else "dual",
-                "fusion_mode": mode,
                 "n_queries": 0,
                 "ms_per_query_seed": 0.0,
                 "ms_per_query_global": 0.0,
@@ -373,11 +434,13 @@ class BifocalSearchEngine:
                 "int16_fallbacks": 0,
                 "b_star": self.b_star,
                 "mean_candidates": 0.0,
-            }
+            })
 
         t0 = time.perf_counter()
-        seed_cands = np.full((nq, max(k_local, 1)), -1, dtype=np.int32)
-        seed_scores = np.zeros((nq, max(k_local, 1)), dtype=np.float32)
+        k_local, k_global = min(nt, k_local), min(nt, k_global)
+        fetch = min(nt, k_local + extra) if k_local else 0
+        seed_cands = np.full((nq, max(fetch, 1)), -1, dtype=np.int32)
+        seed_scores = np.zeros_like(seed_cands, dtype=np.float32)
         seed_cnts = np.zeros(nq, dtype=np.int32)
         stats_buf = np.zeros(4, dtype=np.uint64)
 
@@ -388,26 +451,43 @@ class BifocalSearchEngine:
                 self.index.z1, self.index.z2, self.index.offsets, nt,
                 self.m1, self.m2, self.w2,
                 self.w2, -1e9, 1e9, int(top_m), int(self.b_star),
-                2, 0, 1, int(k_local),
+                2, 0, 1, int(fetch),
                 seed_cands, seed_scores, seed_cnts, stats_buf,
             )
+            if extra:
+                for i, n in enumerate(seed_cnts):
+                    row = seed_cands[i, :n]
+                    kept = row[~refill_mask[i, row]][:k_local]
+                    row[:len(kept)] = kept
+                    seed_cnts[i] = len(kept)
         t_seed = time.perf_counter()
 
-        g_mat = np.empty((nq, nt), dtype=np.float32)
-        self.pf.lib.global_dot_omp(q_global, nq, self.index.global_vecs, nt, dim, g_mat)
+        g_mat = None
+        if not local_only:
+            g_mat = np.empty((nq, nt), dtype=np.float32)
+            self.pf.lib.global_dot_omp(q_global, nq, self.index.global_vecs, nt, dim, g_mat)
+            if extra:
+                g_mat[refill_mask] = -np.inf
         t_glob = time.perf_counter()
 
-        max_u = min(nt, k_local + k_global)
-        union_cands = np.full((nq, max(max_u, 1)), -1, dtype=np.int32)
-        union_cnts = np.zeros(nq, dtype=np.int32)
-        if max_u > 0:
+        if k_global:
+            max_u = min(nt, k_local + k_global)
+            union_cands = np.empty((nq, max_u), dtype=np.int32)
+            union_cnts = np.zeros(nq, dtype=np.int32)
             self.pf.lib.union_seed_and_global_topg_omp(
-                g_mat, nq, nt,
-                seed_cands.ctypes.data if k_local > 0 else 0,
-                seed_cnts.ctypes.data if k_local > 0 else 0,
-                int(k_local), int(k_global),
-                union_cands, union_cnts, int(max_u),
+                g_mat, nq, nt, seed_cands.ctypes.data, seed_cnts.ctypes.data,
+                int(fetch), int(k_global), union_cands, union_cnts, int(max_u),
             )
+            if extra and k_global > nt - extra:
+                # A quota larger than the eligible pool can also nominate masked rows.
+                for i, n in enumerate(union_cnts):
+                    row = union_cands[i, :n]
+                    kept = row[~refill_mask[i, row]]
+                    row[:len(kept)] = kept
+                    union_cnts[i] = len(kept)
+        else:
+            union_cands, union_cnts = seed_cands, seed_cnts
+            max_u = fetch
         t_union = time.perf_counter()
 
         sw_scores = np.zeros((nq, max(max_u, 1)), dtype=np.float32)
@@ -431,32 +511,19 @@ class BifocalSearchEngine:
                 )
         t_sw = time.perf_counter()
 
-        results: list[list[SearchHit]] = []
-        for qi in range(nq):
-            cnt = int(union_cnts[qi])
-            cids = union_cands[qi, :cnt]
-            g_c = g_mat[qi, cids]
-            l_c = sw_scores[qi, :cnt]
-            qs = slice(q_offsets[qi], q_offsets[qi + 1])
-            q_aa_slice = None if q_aa is None else q_aa[qs]
-            results.append(self._hits(cids, g_c, l_c, q1[qs], q2[qs], q_aa_slice, top_out, traceback_topk, mode))
-        t_end = time.perf_counter()
-
         timing = {
             "scoring_mode": "dual_aa" if self.use_aa else "dual",
-            "fusion_mode": mode,
             "n_queries": nq,
             "ms_per_query_seed": round(1000.0 * (t_seed - t0) / max(nq, 1), 3),
             "ms_per_query_global": round(1000.0 * (t_glob - t_seed) / max(nq, 1), 3),
             "ms_per_query_union": round(1000.0 * (t_union - t_glob) / max(nq, 1), 3),
             "ms_per_query_sw16": round(1000.0 * (t_sw - t_union) / max(nq, 1), 3),
-            "ms_per_query_fuse_tb": round(1000.0 * (t_end - t_sw) / max(nq, 1), 3),
-            "ms_per_query_total": round(1000.0 * (t_end - t0) / max(nq, 1), 3),
+            "ms_per_query_total": round(1000.0 * (t_sw - t0) / nq, 3),
             "int16_fallbacks": int(n_fb.value),
             "b_star": self.b_star,
             "mean_candidates": round(float(union_cnts.mean()), 1),
         }
-        return results, timing
+        return CandidateScores(union_cands, union_cnts, sw_scores, g_mat, timing)
 
     def _hits(
         self,
