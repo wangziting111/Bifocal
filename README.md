@@ -1,5 +1,7 @@
 # Bifocal
 
+[![Zenodo: DOI reserved](https://img.shields.io/badge/Zenodo-DOI%20reserved-grey)](#data-availability)
+
 **Bifocal: Sequence-Only Protein Homology Search with Global Embeddings and Factorized Residue Alphabets**
 
 Bifocal performs sequence-only remote homology retrieval, domain localization, and residue-level alignment from a single forward pass through a frozen protein language model (PLM):
@@ -108,6 +110,41 @@ python3 scripts/search.py \
 - Pass `--query-index /path/to/query_index` instead of `--query-fasta` to search pre-encoded queries directly on CPU.
 - Pass `--no-aa` to score with `Dual` alone (without BLOSUM62), and `--fusion equal` for the equal-weight baseline instead of `--fusion laf`.
 - Queries are processed in batches (`--query-batch-size 512` by default) to bound peak RAM on large target databases.
+
+---
+
+## Data Availability
+
+**Bifocal benchmark data v1.0 is a private Zenodo draft.** The reserved DOI [10.5281/zenodo.25674073](https://doi.org/10.5281/zenodo.25674073) will resolve to the download page only after publication. Until then, use the upstream sources and preparation commands in [Training](#training) and [Evaluation](#evaluation). New database snapshots can change benchmark membership.
+
+After publication, download all eight files to `raw/bifocal-v1.0/`, separate from this repository's README. From the repository root, verify the checksums and extract into a **new** `data/` directory:
+
+```bash
+(
+    set -e
+    release=raw/bifocal-v1.0
+    (cd "$release" && shasum -a 256 -c SHA256SUMS)
+    mkdir data
+    for archive in scope40_splits cath_benchmarks swissprot_benchmark alignment_splits; do
+        unzip -q "$release/$archive.zip" -d data
+    done
+)
+```
+
+| Archive | Contents and evaluation entry point |
+| --- | --- |
+| `scope40_splits.zip` | Ordered SCOPe40 sequences, hierarchy labels, H1/H2 partitions and Global validation pairs. Set `scope=data/scope40` instead of `data/prostt5` in the evaluation examples. |
+| `cath_benchmarks.zip` | Use `data/cath/{chain_filtered,nr95,domain_filtered}` for retrieval and localization. Domain-Filtered also includes the open-set split. |
+| `swissprot_benchmark.zip` | `data/swiss/` contains 280,971 targets, two 100-query panels, exclusions and groups. Structural scoring still requires coordinates or query-normalized TM scores. |
+| `alignment_splits.zip` | `data/alignment/` contains indexes for 241 MALIDUP and 130 MALISAM pairs and `rebuild.py`, **not** the fragments or manual alignments. |
+
+For retrieval, these files replace the corresponding data preparation steps, not sequence encoding. Training still requires the external supervision described below. For manual alignment F1, extract `alignment_benchmark/` from [PLMAlign v1.0.0](https://doi.org/10.5281/zenodo.11480660) and run:
+
+```bash
+python3 data/alignment/rebuild.py --alignment-dir raw/alignment_benchmark --out-dir data/manual
+```
+
+Use `data/manual/malidup/` or `data/manual/malisam/` in the [alignment examples](#manual-alignments-functional-sites-and-structural-probes). Functional-site evaluation requires separate annotations. See the archive's `DATA_LICENSES.md` and `THIRD_PARTY_NOTICES.md` for source-specific terms and citations.
 
 ---
 
@@ -258,4 +295,4 @@ Six stripped checkpoints (model weights, symmetric $32\times 32$ log-odds matric
 
 ## License
 
-This project is released under the [MIT License](LICENSE).
+The Bifocal code is released under the [MIT License](LICENSE). The [benchmark data](#data-availability) retain their component-specific licenses.
