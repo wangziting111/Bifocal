@@ -1,6 +1,6 @@
 # Bifocal
 
-[![Zenodo: DOI reserved](https://img.shields.io/badge/Zenodo-DOI%20reserved-grey)](#data-availability)
+[![Benchmark data DOI: 10.5281/zenodo.25674073](https://zenodo.org/badge/DOI/10.5281/zenodo.25674073.svg)](https://doi.org/10.5281/zenodo.25674073)
 
 **Bifocal: Sequence-Only Protein Homology Search with Global Embeddings and Factorized Residue Alphabets**
 
@@ -115,9 +115,9 @@ python3 scripts/search.py \
 
 ## Data Availability
 
-**Bifocal benchmark data v1.0 is a private Zenodo draft.** The reserved DOI [10.5281/zenodo.25674073](https://doi.org/10.5281/zenodo.25674073) will resolve to the download page only after publication. Until then, use the upstream sources and preparation commands in [Training](#training) and [Evaluation](#evaluation). New database snapshots can change benchmark membership.
+The [Bifocal benchmark data (v1.0)](https://doi.org/10.5281/zenodo.25674073) are available on Zenodo. Use this version to reproduce the paper's benchmark splits, sequence order, and exclusion masks. Preparing the data from newer upstream snapshots can change benchmark membership.
 
-After publication, download all eight files to `raw/bifocal-v1.0/`, separate from this repository's README. From the repository root, verify the checksums and extract into a **new** `data/` directory:
+Download all eight files from the [Zenodo record](https://zenodo.org/records/25674073#record-files) to `raw/bifocal-v1.0/`, separate from this repository's README. From the repository root, verify the checksums and extract into a **new** `data/` directory:
 
 ```bash
 (
